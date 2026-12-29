@@ -349,3 +349,24 @@ def test_unavailable_host_and_optional_only_snapshot():
     assert snapshot.summary()["overall"] == "unknown"
     snapshot.record("ssl", "skipped", reason="profile")
     assert not snapshot.summary()["complete"]
+
+
+@pytest.mark.parametrize("jails", [None, 3])
+def test_dashboard_explains_samples_and_actions(probes, jails):
+    metrics = {"age_seconds": 42, "ssh": 68, "ufw": "active", "fail2ban": 512}
+    if jails:
+        metrics["jail_count"] = jails
+    with patch("bastion.commands.health.read_metrics", return_value=metrics), \
+         patch("bastion.commands.health.read_sample", return_value={"counts": "115;6", "age_seconds": 85}):
+        result = CliRunner().invoke(cli, ["--json", "health", "status", "--monitor"])
+    assert result.exit_code == 1
+    tables = {t["name"]: t["rows"] for t in json.loads(result.stdout)["tables"]}
+    rows = {r["Check"]: r for r in tables["security_and_updates"]}
+    assert rows["Firewall"]["Observation"] == "UFW filtering active"
+    assert "68 failed or invalid journal lines in 24h" in rows["SSH"]["Observation"]
+    assert rows["Fail2ban"]["Observation"] == "512 current bans" + (" across 3 jails" if jails else "")
+    assert rows["Updates"]["Observation"] == "115 pending, including 6 security updates"
+    assert rows["Updates"]["Sample"] == "85s ago"
+    actions = {r["Check"]: r["Action"] for r in tables["next_steps"]}
+    assert set(actions) == {"SSH", "Updates"}
+    assert "unattended-upgrade -v --dry-run" in actions["Updates"]

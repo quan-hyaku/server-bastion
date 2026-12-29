@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "99c0f0170ef2dee114516cdb2a3761e932bdf0e8"
+BASE = "32bcbcd6d9da8ca2feb262b37d558282544af0cb"
 
 
 def execute(*args, cwd=ROOT, env=None):
@@ -21,10 +22,11 @@ def release(work, out):
     execute("git", "archive", "--output", work / "base.tar", BASE)
     execute("tar", "-xf", work / "base.tar", "-C", previous)
     execute("uv", "build", "--wheel", "--out-dir", work, previous)
-    old, = work.glob("bastion-0.1.0-*.whl")
+    old, = work.glob("bastion-0.2.0-*.whl")
     execute("uv", "build", "--out-dir", out)
-    new, = out.glob("bastion-0.2.0-*.whl")
-    source, = out.glob("bastion-0.2.0.tar.gz")
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    new, = out.glob(f"bastion-{version}-*.whl")
+    source, = out.glob(f"bastion-{version}.tar.gz")
     subprocess.run([sys.executable, ROOT / "scripts/smoke-install.py", new], check=True)
     execute("uv", "venv", "--python", sys.executable, "migration", cwd=work)
     env = {"HOME": str(work), "PATH": str(work / "migration/bin"), "PYTHONNOUSERSITE": "1"}

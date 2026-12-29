@@ -1,4 +1,4 @@
-# Bastion 0.2.0 operations
+# Bastion 0.3.0 operations
 
 ## Provision a collector
 

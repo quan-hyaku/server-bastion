@@ -7,13 +7,13 @@ A CLI tool for Linux server administration. Wraps common sysadmin tasks — ngin
 **From a built wheel on Linux with uv and Python 3.11 or later**
 
 ```bash
-uv tool install ./dist/bastion-0.2.0-py3-none-any.whl
+uv tool install --force https://github.com/quan-hyaku/server-bastion/releases/download/v0.3.0/bastion-0.3.0-py3-none-any.whl
 bastion --version
 ```
 
 To build and verify the wheel from a checkout, run `uv build` followed by
-`uv run python scripts/smoke-install.py dist/bastion-0.2.0-py3-none-any.whl`.
-The source archive includes the optional systemd collector installer.
+`uv run python scripts/smoke-install.py dist/bastion-0.3.0-py3-none-any.whl`.
+The wheel and source archive include the optional systemd collector installer.
 
 **On an Ubuntu/Debian server:**
 
@@ -266,6 +266,28 @@ separate administrator access. Never grant broad sudo access to improve report c
 
 ### Optional protected metrics on systemd
 
+On Ubuntu or Debian with systemd, run these from a trusted installation as the
+administrator who will read the dashboard. Setup requests sudo after confirmation.
+It creates or reuses the bastion-monitor group, adds the invoking non-root account,
+installs or replaces both jobs, enables their timers and takes the first samples.
+Review any existing access granted to that group first. Setup leaves package
+versions, firewall rules and sudoers unchanged.
+
+```bash
+bastion --dry-run health setup
+bastion health setup
+# Reconnect if your group membership changed.
+bastion health doctor
+bastion health status
+```
+
+For automation use `bastion --json health setup --yes`. Running directly as root
+without sudo leaves reader membership to the administrator. Run the read-only
+`bastion --json health doctor` as the actual reader. It returns 0 when the
+collectors are ready or 1 when a check needs attention. See `data.doctor.checks`.
+An idle oneshot service with a successful result is expected between runs.
+A working collector can still report SSH warnings or pending security updates.
+
 For an unprivileged application, create a dedicated reader group and add only
 authorized monitoring accounts to it. As an administrator, review the scripts
 in a trusted checkout and substitute that group name for `vmmonitor`.
@@ -276,7 +298,7 @@ systemctl list-timers 'bastion-*'
 ```
 
 The root-owned security job publishes only the SSH match count, current ban
-count, UFW state and sample timestamp every minute. A dedicated non-login system account (bastion-updates)
+count, jail count, UFW state and sample timestamp every minute. A dedicated non-login system account (bastion-updates)
 reads local package metadata every five minutes. It uses Ubuntu apt-check or
 the system Python's python3-apt package. The jobs do not refresh package lists.
 The two files are group-readable under /run/bastion-metrics and
@@ -297,6 +319,34 @@ Existing snapshots age out automatically.
 See the [operations guide](docs/operations.md) for role profiles, readiness,
 backup records, the five-minute systemd timer, local incident history, SSH
 freshness checks, pilot measurements and release rollback.
+
+### Security updates on Ubuntu
+
+The dashboard shows the security subset of pending packages. The sample age
+measures time since counting, not when APT last refreshed its package lists.
+The configured unattended-upgrades policy can select a different number.
+Refresh the index and preview the configured selection first.
+
+```bash
+sudo apt update
+sudo unattended-upgrade -v --dry-run
+```
+
+Review the allowed origins and packages. For a security-only run, proceed only
+if the policy selects the intended security sources and dependencies. Additional
+origins such as backports or PPAs can include other upgrades. See the
+[Ubuntu guide](https://ubuntu.com/server/docs/how-to/software/automatic-updates/).
+
+```bash
+sudo unattended-upgrade -v
+sudo systemctl start bastion-updates.service  # if the collector is installed
+bastion health status
+```
+
+SSH counts journal lines matching failed or invalid over 24 hours. Several
+lines can describe one connection. Fail2ban counts current bans across jails,
+so an address in multiple jails contributes more than once. Earlier collectors
+omit the jail count until setup is rerun.
 
 ### Reading host health
 

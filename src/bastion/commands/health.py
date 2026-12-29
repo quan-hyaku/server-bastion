@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import stat
 import socket
 import re
 import subprocess
@@ -20,6 +19,10 @@ from rich.markup import escape
 
 from bastion import monitor as monitoring
 from bastion.jails import jail_names, field
+from bastion.collectors import (
+    METRICS_PATH, METRICS_TTL, UPDATES_PATH, UPDATES_TTL, doctor,
+    inspect_sample, parse_counts, setup, valid_metrics,
+)
 from bastion.config import get_config
 from bastion.output import console, plain, print_data, print_table, print_warning
 from bastion.runner import RunResult, run
@@ -60,47 +63,15 @@ class ProbeError(Exception):
     """A safe reason code for a missing observation."""
 
 
-METRICS_PATH = Path("/run/bastion-metrics/status.json")
-
-UPDATES_PATH = Path("/run/bastion-updates/status.json")
 APT_SCRIPT = Path(__file__).resolve().parents[1] / "apt_counts.py"
 
 
 def read_sample(path: Path, ttl: int) -> dict:
-    """Read only recent atomic snapshots from protected systemd runtime directories."""
-    try:
-        parent = path.parent.lstat()
-        if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o022:
-            return {}
-        if path == METRICS_PATH and parent.st_uid != 0:
-            return {}
-        with path.open() as stream:
-            info = os.fstat(stream.fileno())
-            if (info.st_uid != parent.st_uid or info.st_mode & 0o022
-                    or not stat.S_ISREG(info.st_mode) or info.st_size > 4096):
-                return {}
-            data = json.loads(stream.read(4096))
-        if not isinstance(data, dict) or type(data.get("sampled_at")) is not int:
-            return {}
-        age = int(time()) - data["sampled_at"]
-        if not 0 <= age <= ttl:
-            return {}
-        return {**data, "age_seconds": age}
-    except (OSError, ValueError):
-        return {}
+    return inspect_sample(path, ttl, time())[0]
 
 
 def read_metrics() -> dict:
-    data = read_sample(METRICS_PATH, 150)
-    result = {}
-    for name in ("ssh", "fail2ban"):
-        if type(data.get(name)) is int and data[name] >= 0:
-            result[name] = data[name]
-    if data.get("ufw") in ("active", "inactive"):
-        result["ufw"] = data["ufw"]
-    if result:
-        result["age_seconds"] = data["age_seconds"]
-    return result
+    return valid_metrics(read_sample(METRICS_PATH, METRICS_TTL))
 
 
 @dataclass(frozen=True)
@@ -129,10 +100,10 @@ ACTIONS = {
     "load": "Compare runnable and blocked tasks with the core count.",
     "backup": "Verify the latest dump and its completion record.",
     "restore": "Review the last successful disposable restore drill.",
-    "updates": "Review pending security updates and the APT sample.",
-    "ssh": "Review SSH authentication failures and journal access.",
+    "updates": "Preview the configured policy with sudo unattended-upgrade -v --dry-run.",
+    "ssh": "Review SSH logs and the sshd jail. Warning at 21 lines, critical at 101.",
     "fail2ban": "Inspect jail status and collector permissions.",
-    "ufw": "Check active filtering and collector access.",
+    "ufw": "Review UFW rules and confirm SSH access before enabling filtering.",
 }
 
 
@@ -159,6 +130,8 @@ class Snapshot:
         action = "" if status in ("healthy", "skipped") else ACTIONS.get(
             name.partition(".")[0], "Check tool availability and access."
         )
+        if status == "unknown" and name in ("ssh", "fail2ban", "ufw.status", "updates"):
+            action = "Run bastion health doctor to check collector access and freshness."
         check = Check(name, details.pop("resource", name), status,
                       datetime.now(timezone.utc).isoformat(),
                       round((perf_counter() - self.probe_started) * 1000),
@@ -375,7 +348,6 @@ class Snapshot:
                 state = self.metrics["ufw"]
                 level = "healthy" if state == "active" else "critical"
                 self.record("ufw.status", level, state=state, **self.metric_source())
-                console.print("UFW filtering:", _style(state, level))
                 return
             result = self.read("ufw", "status", timeout=5)
             match = re.search(r"^Status: (active|inactive)$", result.stdout, re.MULTILINE)
@@ -384,7 +356,6 @@ class Snapshot:
             state = match[1]
             level = "healthy" if state == "active" else "critical"
             self.record("ufw.status", level, state=state)
-            console.print("UFW filtering:", _style(state, level))
 
     def postgres_readiness(self):
         # Debian's umbrella unit stays active even when its cluster stops.
@@ -505,7 +476,10 @@ class Snapshot:
         if "fail2ban" in self.metrics:
             total = self.metrics["fail2ban"]
             self.system["banned_ips"] = total
-            self.record("fail2ban", "healthy", count=total, **self.metric_source())
+            details = self.metric_source()
+            if "jail_count" in self.metrics:
+                details["jail_count"] = self.metrics["jail_count"]
+            self.record("fail2ban", "healthy", count=total, **details)
             return
         with self.probe("fail2ban"):
             raw = self.read("fail2ban-client", "status").stdout
@@ -525,7 +499,7 @@ class Snapshot:
                     self.record("fail2ban.jail", "healthy", resource=jail, count=int(banned))
             if observed == expected:
                 self.system["banned_ips"] = total
-                self.record("fail2ban", "healthy", count=total)
+                self.record("fail2ban", "healthy", count=total, jail_count=observed)
 
     def security(self):
         self.system.update(failed_ssh_logins_24h="?", banned_ips="?")
@@ -533,16 +507,13 @@ class Snapshot:
             self.ssh()
         if self.enabled("fail2ban"):
             self.fail2ban()
-        console.print("[bold]Security[/bold]")
-        console.print(f"  Failed SSH log lines (24h): {self.system['failed_ssh_logins_24h']}")
-        console.print(f"  Current jail bans: {self.system['banned_ips']}")
 
     def updates(self):
         self.system.update(pending_updates="?", security_updates="?")
         with self.probe("updates"):
             if monotonic() >= self.deadline:
                 raise ProbeError("deadline")
-            cached = {} if self.dry_run else read_sample(UPDATES_PATH, 900)
+            cached = {} if self.dry_run else read_sample(UPDATES_PATH, UPDATES_TTL)
             details = {}
             if cached and isinstance(cached.get("counts"), str):
                 raw = cached["counts"]
@@ -554,23 +525,59 @@ class Snapshot:
                 except (FileNotFoundError, subprocess.TimeoutExpired):
                     raw = self.read("/usr/bin/python3", "-I", str(APT_SCRIPT), timeout=10).stdout
                     details["source"] = "python-apt"
-            match = re.fullmatch(r"(\d+);(\d+)", raw)
-            if not match:
-                raise ValueError
-            total, security = map(int, match.groups())
-            if security > total:
-                raise ValueError
+            total, security = parse_counts(raw)
             self.system.update(pending_updates=total, security_updates=security)
             self.record("updates", "warning" if security else "healthy",
                         pending=total, security=security, **details)
-        console.print("[bold]System Updates[/bold]")
-        console.print(f"  Pending updates: {self.system['pending_updates']}")
-        console.print(f"  Security updates: {self.system['security_updates']}")
+
+
+def dashboard(checks):
+    labels = {"ufw.status": "Firewall", "ssh": "SSH", "fail2ban": "Fail2ban", "updates": "Updates"}
+    rows = []
+    findings = []
+    for check in checks:
+        name, status, reason = check["id"], check["status"], check["reason"]
+        label = labels.get(name, name)
+        if check["resource"] != name:
+            label += " " + check["resource"]
+        label = escape(label)
+        if status == "skipped":
+            continue
+        level = _style(status.upper(), status)
+        if name in labels:
+            source = f"{check['age_seconds']}s ago" if "age_seconds" in check else "Direct"
+            if status == "unknown":
+                detail = reason.replace("_", " ")
+                source = "—"
+            elif name == "ssh":
+                detail = f"{check['count']} failed or invalid journal lines in 24h"
+            elif name == "fail2ban":
+                detail = f"{check['count']} current bans"
+                if "jail_count" in check:
+                    jails = check["jail_count"]
+                    detail += f" across {jails} jail" + ("" if jails == 1 else "s")
+            elif name == "ufw.status":
+                detail = "UFW filtering " + check["state"]
+            else:
+                detail = f"{check['pending']} pending, including {check['security']} security updates"
+            rows.append((label, level, detail, source))
+        if check["next_action"]:
+            if name not in labels and reason != status:
+                label += " (" + escape(reason.replace("_", " ")) + ")"
+            findings.append((label, level, check["next_action"]))
+    if rows:
+        print_table("Security and updates", ["Check", "Status", "Observation", "Sample"], rows)
+    if findings:
+        print_table("Next steps", ["Check", "Status", "Action"], findings)
 
 
 @click.group("health")
 def health() -> None:
     """Server health dashboard."""
+
+
+health.add_command(setup)
+health.add_command(doctor)
 
 
 @health.command("status")
@@ -600,10 +607,7 @@ def collect(ctx: click.Context) -> dict:
     else:
         snapshot.system.update(pending_updates="?", security_updates="?")
     report = snapshot.summary()
-    findings = [(escape(c["id"]), escape(c["resource"]), c["status"], c["reason"], c["next_action"])
-                for c in report["checks"] if c["next_action"]]
-    if findings:
-        print_table("Findings", ["Check", "Resource", "Status", "Reason", "Next action"], findings)
+    dashboard(report["checks"])
     overall = report["overall"]
     console.print("Overall:", _style(overall.upper(), overall))
     print_data("system", snapshot.system)

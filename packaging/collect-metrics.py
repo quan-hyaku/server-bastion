@@ -34,14 +34,15 @@ def bans():
     if not match:
         raise ValueError
     count = 0
-    for jail in filter(None, map(str.strip, match[1].split(","))):
+    jails = [j.strip() for j in match[1].split(",") if j.strip()]
+    for jail in jails:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", jail):
             raise ValueError
         banned = re.search(r"Currently banned:\s*(\d+)", read(client, "status", jail))
         if not banned:
             raise ValueError
         count += int(banned[1])
-    return count
+    return count, len(jails)
 
 
 def firewall():
@@ -55,7 +56,10 @@ def main():
     data = {"sampled_at": int(time.time())}
     for name, collect in (("ufw", firewall), ("fail2ban", bans), ("ssh", ssh)):
         try:
-            data[name] = collect()
+            if name == "fail2ban":
+                data[name], data["jail_count"] = collect()
+            else:
+                data[name] = collect()
         except (OSError, subprocess.SubprocessError, ValueError):
             print(f"{name} unavailable", flush=True)
     with tempfile.NamedTemporaryFile(dir=DIRECTORY, mode="w", delete=False) as out:

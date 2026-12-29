@@ -33,6 +33,14 @@ def main(work: Path, wheel: Path | None = None) -> None:
     if "health" not in cli("--help"):
         raise RuntimeError("Missing health command")
 
+    setup = json.loads(cli("--json", "--dry-run", "health", "setup"))
+    if setup["data"]["setup"]["applied"] or "doctor" not in cli("health", "--help"):
+        raise RuntimeError("Invalid collector setup preview or missing doctor")
+    for filename in ("collect-metrics.py", "install-metrics.sh"):
+        installed = next(work.glob("env/lib/python*/site-packages")) / "bastion/packaging" / filename
+        if installed.read_bytes() != (ROOT / "packaging" / filename).read_bytes():
+            raise RuntimeError(f"Collector mismatch for {filename}")
+
     (work / "profile.yaml").write_text(
         "tune:\n  sysctl_conf: /example/smoke.conf\n  limits_conf: /example/limits.conf\n"
     )
