@@ -6,6 +6,7 @@
 # Usage:
 #   bash install.sh                    # run from the project directory
 #   bash install.sh --repo URL         # clone from a git repo first
+#   bash install.sh --monitoring      # install locally without any sudo calls
 #   bash install.sh --sudoers          # also set up passwordless sudo for bastion commands
 
 set -euo pipefail
@@ -14,6 +15,7 @@ INSTALL_DIR="$HOME/.local/share/bastion"
 CONFIG_DIR="$HOME/.config/bastion"
 REPO_URL=""
 SETUP_SUDOERS=false
+MONITORING=false
 
 # ── Parse args ──────────────────────────────────────────────────────
 
@@ -23,13 +25,17 @@ while [[ $# -gt 0 ]]; do
             REPO_URL="$2"
             shift 2
             ;;
+        --monitoring)
+            MONITORING=true
+            shift
+            ;;
         --sudoers)
             SETUP_SUDOERS=true
             shift
             ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: bash install.sh [--repo URL] [--sudoers]"
+            echo "Usage: bash install.sh [--monitoring] or bash install.sh [--repo URL] [--sudoers]"
             exit 1
             ;;
     esac
@@ -44,7 +50,7 @@ fail()    { echo -e "\033[1;31m[FAIL]\033[0m $*"; exit 1; }
 
 check_not_root() {
     if [[ $EUID -eq 0 ]]; then
-        fail "Do not run this script as root or with sudo. Run as your normal user:\n       bash install.sh [--repo URL] [--sudoers]\n       The script will prompt for sudo only when needed."
+        fail "Do not run this script as root or with sudo. Run as your normal user:\n       bash install.sh [--monitoring] or bash install.sh [--repo URL] [--sudoers]\n       The script will prompt for sudo only when needed."
     fi
 }
 
@@ -228,10 +234,10 @@ $current_user ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin
 $current_user ALL=(ALL) NOPASSWD: /usr/sbin/ufw
 $current_user ALL=(ALL) NOPASSWD: /usr/bin/fail2ban-client
 # nginx site management (symlinks in sites-enabled only)
-$current_user ALL=(ALL) NOPASSWD: /usr/bin/ln -sf /etc/nginx/sites-available/* /etc/nginx/sites-enabled/*
+$current_user ALL=(ALL) NOPASSWD: /usr/bin/ln -sT /etc/nginx/sites-available/* /etc/nginx/sites-enabled/*
 $current_user ALL=(ALL) NOPASSWD: /usr/bin/rm /etc/nginx/sites-enabled/*
 # file operations (restricted to config paths)
-$current_user ALL=(ALL) NOPASSWD: /usr/bin/tee /etc/nginx/*, /usr/bin/tee /etc/cron.d/bastion-*, /usr/bin/tee /etc/fail2ban/*, /usr/bin/tee /etc/sysctl.d/99-bastion.conf, /usr/bin/tee /etc/security/limits.d/99-bastion.conf, /usr/bin/tee /usr/local/maldetect/conf.maldet, /usr/bin/tee /etc/postgresql/*/*
+$current_user ALL=(ALL) NOPASSWD: /usr/bin/tee /etc/nginx/*, /usr/bin/tee /etc/cron.d/bastion-*, /usr/bin/tee /etc/fail2ban/*, /usr/bin/tee /etc/sysctl.d/99-bastion.conf, /usr/bin/tee /etc/security/limits.d/99-bastion.conf, /usr/bin/tee -a -- /etc/security/limits.d/99-bastion.conf, /usr/bin/tee /usr/local/maldetect/conf.maldet, /usr/bin/tee /etc/postgresql/*/*
 $current_user ALL=(ALL) NOPASSWD: /usr/bin/cat /etc/nginx/*, /usr/bin/cat /etc/postgresql/*/*, /usr/bin/cat /etc/cron.d/bastion-*, /usr/bin/cat /usr/local/maldetect/conf.maldet
 $current_user ALL=(ALL) NOPASSWD: /usr/bin/rm /etc/cron.d/bastion-*, /usr/bin/rm -f /etc/cron.d/bastion-*, /usr/bin/rm -f /etc/fail2ban/jail.d/*, /usr/bin/rm -f /etc/fail2ban/filter.d/*
 $current_user ALL=(ALL) NOPASSWD: /usr/bin/mkdir -p /etc/nginx/snippets
@@ -330,6 +336,21 @@ setup_path() {
 
 # ── Main ────────────────────────────────────────────────────────────
 
+# The caller supplies an unprivileged account and uv. Keep the normal
+# administrator installation, shell profiles and system packages untouched.
+install_monitoring() {
+    local source_dir monitor_dir
+    source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    monitor_dir="$HOME/.local/share/bastion-monitor"
+    [[ -f "$source_dir/pyproject.toml" ]] || fail "Run --monitoring from a trusted checkout."
+    command -v uv >/dev/null || fail "Install uv for this user before running --monitoring."
+    umask 077
+    UV_TOOL_DIR="$monitor_dir/tools" UV_TOOL_BIN_DIR="$monitor_dir/bin" \
+        uv tool install "$source_dir" --force
+    success "Run $monitor_dir/bin/bastion --json health status --monitor"
+    warn "Existing account permissions are unchanged. Use a dedicated account without sudo rights."
+}
+
 main() {
     echo ""
     echo "=================================="
@@ -337,7 +358,18 @@ main() {
     echo "=================================="
     echo ""
 
+    if [[ "$MONITORING" == true ]]; then
+        if [[ "$SETUP_SUDOERS" == true || -n "$REPO_URL" ]]; then
+            fail "--monitoring cannot be combined with --sudoers or --repo."
+        fi
+        check_not_root
+        install_monitoring
+        return
+    fi
     check_not_root
+    if [[ "$SETUP_SUDOERS" == true ]]; then
+        warn "Broad passwordless administrator access. Never use --sudoers for monitoring or app accounts."
+    fi
     install_prerequisites
     install_uv
     install_source

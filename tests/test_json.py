@@ -53,3 +53,29 @@ def test_human_mode_unchanged():
     assert result.exit_code == 1
     assert "Invalid site name" in result.output
     assert not result.output.lstrip().startswith("{")
+
+
+def test_unknown_subcommand_keeps_stdout_parseable():
+    result = CliRunner().invoke(cli, ["--json", "health", "unknown"])
+    assert result.exit_code == 2
+    report = json.loads(result.stdout)
+    assert report["ok"] is False
+    assert "No such command" in report["messages"][-1]["text"]
+
+
+def test_missing_executable_returns_json():
+    with patch("bastion.commands.fail2ban.run", side_effect=FileNotFoundError()):
+        result = CliRunner().invoke(cli, ["--json", "fail2ban", "list-jails"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["ok"] is False
+
+
+def test_invalid_root_options_and_profiles(tmp_path):
+    profile = tmp_path / "broken.yaml"
+    profile.write_text("name: [secret-value")
+    for options in [["--unknown"], ["--profile", str(tmp_path / "missing")],
+                    ["--profile", str(profile)]]:
+        result = CliRunner().invoke(cli, ["--json", *options, "health", "status"])
+        assert result.exit_code != 0
+        assert json.loads(result.stdout)["ok"] is False
+        assert "secret-value" not in result.output

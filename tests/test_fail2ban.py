@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from bastion.cli import cli
@@ -164,3 +167,78 @@ class TestFail2banShowConfig:
         result = runner.invoke(cli, ["fail2ban", "show-config", "nope"])
         assert result.exit_code == 1
         assert "Unknown jail" in result.output
+
+
+@pytest.mark.parametrize("has_log", [True, False])
+def test_sshd_log_source(has_log):
+    with patch("bastion.commands.fail2ban.Path.is_file", return_value=has_log):
+        result = CliRunner().invoke(cli, ["fail2ban", "show-config", "sshd"])
+    assert result.exit_code == 0
+    assert ("/var/log/auth.log" in result.output) == has_log
+    assert ("backend  = systemd" in result.output) != has_log
+
+
+def test_status_denied():
+    with patch("bastion.runner.subprocess.run", return_value=subprocess.CompletedProcess(
+        [], 1, "", "Permission denied"
+    )):
+        result = CliRunner().invoke(cli, ["--json", "fail2ban", "status"])
+    assert result.exit_code == 1
+    assert not json.loads(result.stdout)["ok"]
+
+
+def test_setup_preview():
+    with patch("bastion.runner.subprocess.run") as execute:
+        result = CliRunner().invoke(cli, ["--json", "--dry-run", "fail2ban", "setup", "sshd"])
+    execute.assert_not_called()
+    assert result.exit_code == 0
+    assert all(m["level"] == "dry-run" for m in json.loads(result.stdout)["messages"])
+
+
+def test_failed_daemon_starts_only_after_config_validation():
+    commands = []
+
+    def fake(args, **kwargs):
+        commands.append(args)
+        return RunResult("mock", 0, "failed" if args[0] == "systemctl" else "", "")
+
+    with patch("bastion.commands.fail2ban.run", side_effect=fake), \
+         patch("bastion.commands.fail2ban.write_file_sudo"):
+        result = CliRunner().invoke(cli, ["fail2ban", "setup", "sshd"])
+    assert result.exit_code == 0
+    assert commands == [
+        ["fail2ban-client", "-t"],
+        ["systemctl", "is-failed", "fail2ban"],
+        ["systemctl", "start", "fail2ban"],
+    ]
+
+
+@pytest.mark.parametrize("text", ["", "bad", "Jail list: sshd,", "Jail list: ../a",
+                                 "Number of jail: 2\nJail list: one", "Jail list: one, one"])
+def test_bad_list_never_means_zero(text):
+    with patch("bastion.commands.fail2ban.run", return_value=RunResult("", 0, text, "")):
+        result = CliRunner().invoke(cli, ["--json", "fail2ban", "list-jails"])
+    report = json.loads(result.stdout)
+    assert result.exit_code == 1 and not report["ok"] and not report["tables"]
+
+
+@pytest.mark.parametrize("before,after,outcome,code", [
+    (False, False, "already_absent", 0), (True, False, "changed", 0),
+    (True, True, "indeterminate", 1), (True, None, "indeterminate", 1),
+])
+def test_unban_checks_membership(before, after, outcome, code):
+    def members(present):
+        if present is None:
+            return subprocess.TimeoutExpired("status", 1)
+        return RunResult("", 0, f"Currently banned: {int(present)}\nBanned IP list: "
+                         + ("192.0.2.42" if present else ""), "")
+
+    with patch("bastion.commands.fail2ban.os.geteuid", return_value=1000), \
+         patch("bastion.commands.fail2ban.run", side_effect=[
+             members(before), RunResult("", 0, "1", ""), members(after)]) as execute:
+        result = CliRunner().invoke(cli, ["--json", "fail2ban", "unban", "192.0.2.42",
+                                          "--jail", "sshd", "--non-interactive"])
+    assert result.exit_code == code
+    assert json.loads(result.stdout)["data"]["fail2ban"]["outcome"] == outcome
+    assert execute.call_count == (3 if before else 1)
+    assert all(c.args[0][:2] == ["sudo", "-n"] for c in execute.call_args_list)

@@ -8,9 +8,12 @@ import sys
 from pathlib import Path
 
 import click
+import yaml
+from rich.markup import escape
 
 from bastion import __version__, output
 from bastion.commands import ALL_COMMANDS
+from bastion.commands.health import MonitorExit
 from bastion.config import load_config
 from bastion.output import print_error, print_success
 from bastion.runner import CommandError
@@ -21,37 +24,55 @@ class BastionCLI(click.Group):
 
     With --json, human output is redirected to stderr and a single JSON
     document is written to stdout, whatever the outcome. The exit code is
-    unchanged, so scripts can rely on either.
+    preserved. Monitoring codes describe host health separately from ok.
     """
 
-    def invoke(self, ctx: click.Context) -> None:
-        json_out = bool(ctx.params.get("json_out"))
+    def main(self, args=None, prog_name=None, complete_var=None, standalone_mode=True, **extra):
+        # Root parsing (including --profile path validation) precedes invoke().
+        argv = list(sys.argv[1:] if args is None else args)
+        json_out = "--json" in argv[:argv.index("--") if "--" in argv else len(argv)]
         output.json_mode(json_out)
         if not json_out:
-            return self._invoke(ctx)
+            return super().main(argv, prog_name, complete_var, standalone_mode, **extra)
 
         code = 0
-        try:
-            with contextlib.redirect_stdout(sys.stderr):
-                self._invoke(ctx)
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else 1
-        except click.ClickException as exc:
-            print_error(exc.format_message())
-            code = exc.exit_code
-        sys.stdout.write(output.json_document(ok=code == 0) + "\n")
-        if code:
+        monitored = False
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                code = super().main(argv, prog_name, complete_var, False, **extra) or 0
+            except MonitorExit as exc:
+                monitored = True
+                code = exc.code
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except click.ClickException as exc:
+                print_error(escape(exc.format_message()))
+                code = exc.exit_code
+            except click.Abort:
+                print_error("Aborted!")
+                code = 1
+            except Exception:
+                # A machine caller still needs a document. Avoid leaking arguments.
+                print_error("Unexpected command failure.")
+                code = 1
+        sys.stdout.write(output.json_document(ok=monitored or code == 0) + "\n")
+        if code and standalone_mode:
             raise SystemExit(code)
+        return code
 
-    def _invoke(self, ctx: click.Context) -> None:
+    def invoke(self, ctx: click.Context) -> None:
         try:
             super().invoke(ctx)
         except CommandError:
             # Error message already printed by runner.run()
             raise SystemExit(1)
-        except subprocess.TimeoutExpired as exc:
-            print_error(f"Command timed out: {exc.cmd}")
+        except subprocess.TimeoutExpired:
+            print_error("Command timed out.")
             raise SystemExit(1)
+        except OSError as exc:
+            raise click.ClickException(exc.strerror or "Unable to access a file or command.") from exc
+        except (yaml.YAMLError, UnicodeError) as exc:
+            raise click.ClickException("Invalid YAML or text encoding.") from exc
 
 
 @click.group(cls=BastionCLI)

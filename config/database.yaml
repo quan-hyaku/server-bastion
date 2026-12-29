@@ -1,0 +1,12 @@
+name: database
+health:
+  services: [postgresql]
+  mounts: [/]
+  skip_checks: [ssl, fail2ban]
+  # Enable after provisioning readable completion records.
+  # backup_record: /var/lib/bastion-backups/app.json
+  # backup_max_hours: 24
+  # restore_record: /var/lib/bastion-backups/restore.json
+  # restore_max_days: 90
+postgres:
+  port: 5432

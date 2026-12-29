@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import re
+from contextlib import contextmanager
+import subprocess
 from importlib import resources
 from pathlib import Path
 
@@ -10,12 +14,13 @@ import click
 from bastion.config import get_config
 from bastion.output import (
     console,
+    print_command,
     print_error,
     print_success,
     print_table,
     print_warning,
 )
-from bastion.runner import run, write_file_sudo
+from bastion.runner import CommandError, run, write_file_sudo
 
 
 # ── Cloudflare helpers ──────────────────────────────────────────────
@@ -41,24 +46,19 @@ def _site_has_include(site_path: Path, include_line: str) -> bool:
     if not site_path.exists():
         return False
     content = site_path.read_text()
-    return include_line in content
+    return any(line.partition("#")[0].strip() == include_line for line in content.splitlines())
 
 
 def _add_include_to_site(site_path: Path, include_line: str) -> None:
     """Add an include directive inside the first server block of a site config."""
     content = site_path.read_text()
-    # Insert after the first opening brace of a server block
-    marker = "server {"
-    idx = content.find(marker)
-    if idx == -1:
-        marker = "server{"
-        idx = content.find(marker)
-    if idx == -1:
+    block = re.search(r"^\s*server\s*\{", content, re.MULTILINE)
+    if not block:
         print_warning(f"No 'server {{' block in {site_path.name}, adding at top.")
         new_content = f"{include_line}\n{content}"
     else:
-        insert_pos = idx + len(marker)
-        new_content = content[:insert_pos] + f"\n    {include_line}" + content[insert_pos:]
+        insert_pos = block.end()
+        new_content = content[:insert_pos] + f"\n    {include_line}\n" + content[insert_pos:].removeprefix("\n")
 
     _deploy_file(new_content, site_path)
 
@@ -67,7 +67,7 @@ def _remove_include_from_site(site_path: Path, include_line: str) -> None:
     """Remove an include directive from a site config."""
     content = site_path.read_text()
     lines = content.splitlines(keepends=True)
-    new_lines = [line for line in lines if include_line not in line]
+    new_lines = [line for line in lines if line.partition("#")[0].strip() != include_line]
     _deploy_file("".join(new_lines), site_path)
 
 
@@ -154,27 +154,83 @@ def _prompt_site_selection(
     return list(to_enable_set), list(to_disable_set)
 
 
+@contextmanager
+def _cloudflare_edits(paths: list[Path]):
+    """Remember original files before any privileged writes. Serialize site edits."""
+    originals = {}
+    for path in paths:
+        if path.is_symlink():
+            raise click.ClickException(f"Refusing to edit a symbolic link: {path}")
+        try:
+            originals[path] = path.read_bytes().decode()
+        except FileNotFoundError:
+            originals[path] = None
+    try:
+        yield
+    except (CommandError, subprocess.TimeoutExpired, OSError, SystemExit, KeyboardInterrupt):
+        for path, content in reversed(list(originals.items())):
+            try:
+                if path.is_symlink():
+                    raise OSError
+                current = path.read_bytes().decode() if path.exists() else None
+                if current == content:
+                    continue
+                if content is None:
+                    run(["rm", "--", str(path)], use_sudo=True)
+                else:
+                    _deploy_file(content, path)
+                print_warning(f"Rolled back {path}.")
+            except (CommandError, subprocess.TimeoutExpired, OSError, UnicodeError):
+                print_error(f"Rollback failed for {path}. Restore it before reloading nginx.")
+        raise
+
+
+def _apply_site_selection(
+    sites_dir: Path, include: str, label: str,
+    enable: list[str], disable: list[str], *, preview: bool,
+) -> None:
+    for site in enable:
+        if preview:
+            print_command(f"{site}: enable {label}", dry_run=True)
+        else:
+            _add_include_to_site(sites_dir / site, include)
+            print_success(f"  {site}: {label} include added")
+    for site in disable:
+        if preview:
+            print_command(f"{site}: disable {label}", dry_run=True)
+        else:
+            _remove_include_from_site(sites_dir / site, include)
+            print_warning(f"  {site}: {label} include removed")
+
+
 def _root_crontab() -> list[str]:
     """Return root's crontab lines (empty when root has no crontab)."""
-    result = run(["sudo", "crontab", "-l"], check=False)
-    return result.stdout.splitlines() if result.ok else []
+    result = run(["sudo", "crontab", "-l"], check=False, strip_stdout=False)
+    if result.ok:
+        return result.stdout.removesuffix("\n").split("\n") if result.stdout else []
+    if result.returncode == 1 and result.stderr == "no crontab for root" and not result.stdout:
+        return []
+    raise click.ClickException("Cannot read root crontab. Check sudo and crontab permissions.")
 
 
 def _crontab_without(script_path: str) -> list[str]:
-    """Root's crontab minus any bastion cloudflare-refresh entries."""
-    return [
-        line for line in _root_crontab()
-        if script_path not in line and line.strip() != CRON_COMMENT
-    ]
+    """Preserve unrelated jobs, including commands with similar paths."""
+    kept: list[str] = []
+    for line in _root_crontab():
+        if line.strip() == f"{CRON_SCHEDULE} {script_path}":
+            if kept and kept[-1].strip() == CRON_COMMENT:
+                kept.pop()
+        else:
+            kept.append(line)
+    return kept
 
 
 def _write_root_crontab(lines: list[str]) -> None:
-    run(["crontab", "-"], use_sudo=True, input="\n".join([*lines, ""]))
+    run(["crontab", "-"], use_sudo=True, input="".join(line + "\n" for line in lines))
 
 
 def _is_cronjob_installed(script_path: str) -> bool:
-    """Check if the cloudflare refresh cronjob is installed in root's crontab."""
-    return any(script_path in line for line in _root_crontab())
+    return any(line.strip() == f"{CRON_SCHEDULE} {script_path}" for line in _root_crontab())
 
 
 def _install_cronjob(script_path: str) -> None:
@@ -230,17 +286,37 @@ def enable_site(ctx: click.Context, site: str) -> None:
     """Enable an nginx site by creating a symlink."""
     _validate_site_name(site)
     cfg = get_config(ctx).nginx
-    source = Path(cfg.sites_available) / site
-    target = Path(cfg.sites_enabled) / site
+    source = (Path(cfg.sites_available) / site).absolute()
+    target = (Path(cfg.sites_enabled) / site).absolute()
 
-    if not source.exists():
+    if not source.is_file():
         print_error(f"Site config not found: {source}")
         raise SystemExit(1)
 
-    run(["ln", "-sf", str(source), str(target)], use_sudo=True)
-    run(cfg.config_test_cmd, use_sudo=True)
+    created = not (target.is_symlink() or target.exists())
+    if created:
+        # Never replace a competing entry or follow a directory destination.
+        run(["ln", "-sT", str(source), str(target)], use_sudo=True)
+    elif not (target.is_symlink() and target.exists() and target.samefile(source)):
+        raise click.ClickException(f"Refusing to replace existing nginx entry {target}")
+
+    try:
+        run(cfg.config_test_cmd, use_sudo=True)
+    except (Exception, KeyboardInterrupt):
+        # Restore the link even if parsing a custom test command failed.
+        if created and not ctx.obj.get("dry_run"):
+            try:
+                if target.is_symlink() and target.readlink() == source:
+                    run(["rm", str(target)], use_sudo=True)
+                    print_warning(f"Validation failed. Removed new site link {target}.")
+                else:
+                    print_warning(f"Site link changed during validation. Inspect {target}.")
+            except (CommandError, subprocess.TimeoutExpired, OSError):
+                print_error(f"Site rollback failed. Inspect {target} before reloading nginx.")
+        raise
     run(cfg.reload_cmd, use_sudo=True)
-    print_success(f"Site '{site}' enabled and nginx reloaded.")
+    if not ctx.obj.get("dry_run"):
+        print_success(f"Site '{site}' enabled and nginx reloaded.")
 
 
 @nginx.command("disable")
@@ -250,15 +326,40 @@ def disable_site(ctx: click.Context, site: str) -> None:
     """Disable an nginx site by removing its symlink."""
     _validate_site_name(site)
     cfg = get_config(ctx).nginx
-    target = Path(cfg.sites_enabled) / site
+    target = (Path(cfg.sites_enabled) / site).absolute()
 
-    if not target.exists():
+    try:
+        # Keep the exact link text, including relative paths and dangling links.
+        original = os.readlink(target)
+    except FileNotFoundError:
         print_warning(f"Site '{site}' is not currently enabled.")
         return
+    except OSError as exc:
+        raise click.ClickException(
+            f"Cannot read site symlink {target}. Refusing removal ({exc.strerror})."
+        ) from exc
 
     run(["rm", str(target)], use_sudo=True)
+    try:
+        run(cfg.config_test_cmd, use_sudo=True)
+    except (Exception, KeyboardInterrupt):
+        if not ctx.obj.get("dry_run"):
+            # Never force replacement if another administrator recreated the entry.
+            restore = ["ln", "-sT"]
+            if original.startswith("-"):
+                restore.append("--")
+            try:
+                run([*restore, original, str(target)], use_sudo=True)
+                print_warning(f"Validation failed. Restored site link {target}.")
+            except (CommandError, subprocess.TimeoutExpired, OSError):
+                print_error(
+                    f"Site rollback failed. Inspect {target} before reloading nginx. "
+                    f"Original link destination was {original!r}."
+                )
+        raise
     run(cfg.reload_cmd, use_sudo=True)
-    print_success(f"Site '{site}' disabled and nginx reloaded.")
+    if not ctx.obj.get("dry_run"):
+        print_success(f"Site '{site}' disabled and nginx reloaded.")
 
 
 @nginx.command("test")
@@ -267,6 +368,8 @@ def test_config(ctx: click.Context) -> None:
     """Test nginx configuration syntax."""
     cfg = get_config(ctx).nginx
     result = run(cfg.config_test_cmd, use_sudo=True, check=False)
+    if ctx.obj.get("dry_run"):
+        return
     if result.ok:
         print_success("Nginx configuration test passed.")
     else:
@@ -281,7 +384,8 @@ def reload_nginx(ctx: click.Context) -> None:
     cfg = get_config(ctx).nginx
     run(cfg.config_test_cmd, use_sudo=True)
     run(cfg.reload_cmd, use_sudo=True)
-    print_success("Nginx reloaded successfully.")
+    if not ctx.obj.get("dry_run"):
+        print_success("Nginx reloaded successfully.")
 
 
 @nginx.command("cloudflare")
@@ -325,14 +429,14 @@ def cloudflare_setup(ctx: click.Context) -> None:
         click.echo("  - cloudflare-allow.conf   (block non-Cloudflare traffic)")
         redeploy = click.confirm("Deploy snippet files?", default=True)
 
-    if redeploy or not (realip_exists and allow_exists):
-        run(["mkdir", "-p", str(snippets_dir)], use_sudo=True)
-        realip_src = _nginx_templates() / "cloudflare-realip.conf"
-        allow_src = _nginx_templates() / "cloudflare-allow.conf"
-        _deploy_file(realip_src.read_text(), snippets_dir / "cloudflare-realip.conf")
-        _deploy_file(allow_src.read_text(), snippets_dir / "cloudflare-allow.conf")
-        print_success(f"Snippet files deployed to {snippets_dir}")
+    if not redeploy and not (realip_exists and allow_exists):
+        print_warning("Setup cancelled. Both snippets are required.")
+        return
 
+    preview = ctx.obj["dry_run"]
+    if not isinstance(script_path, str) or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", script_path):
+        raise click.ClickException("Expected a plain absolute refresh script path.")
+    cron_installed = None if preview else _is_cronjob_installed(script_path)
     # ── Step 2: Toggle real IP restoration per site ─────────────────
     click.secho("\n── Step 2: Cloudflare Real IP restoration ──", bold=True)
     click.echo("Restores the real visitor IP from CF-Connecting-IP header.")
@@ -342,13 +446,6 @@ def cloudflare_setup(ctx: click.Context) -> None:
         sites, sites_dir, CF_REALIP_INCLUDE,
         "Which sites should use Cloudflare Real IP?",
     )
-
-    for site in to_enable:
-        _add_include_to_site(sites_dir / site, CF_REALIP_INCLUDE)
-        print_success(f"  {site}: real IP enabled")
-    for site in to_disable:
-        _remove_include_from_site(sites_dir / site, CF_REALIP_INCLUDE)
-        print_warning(f"  {site}: real IP disabled")
 
     # ── Step 3: Toggle Cloudflare-only access per site ──────────────
     click.secho("\n── Step 3: Cloudflare-only access (block direct traffic) ──", bold=True)
@@ -360,20 +457,53 @@ def cloudflare_setup(ctx: click.Context) -> None:
         "Which sites should only accept Cloudflare traffic?",
     )
 
-    for site in allow_enable:
-        _add_include_to_site(sites_dir / site, CF_ALLOW_INCLUDE)
-        print_success(f"  {site}: Cloudflare-only enabled")
-    for site in allow_disable:
-        _remove_include_from_site(sites_dir / site, CF_ALLOW_INCLUDE)
-        print_warning(f"  {site}: Cloudflare-only disabled")
+    paths = [sites_dir / site for site in set(to_enable + to_disable + allow_enable + allow_disable)]
+    if redeploy:
+        paths.extend(snippets_dir / f"cloudflare-{kind}.conf" for kind in ("realip", "allow"))
+    with _cloudflare_edits([] if preview else paths):
+        if redeploy:
+            run(["mkdir", "-p", str(snippets_dir)], use_sudo=True)
+            realip_src = _nginx_templates() / "cloudflare-realip.conf"
+            allow_src = _nginx_templates() / "cloudflare-allow.conf"
+            _deploy_file(realip_src.read_text(), snippets_dir / "cloudflare-realip.conf")
+            _deploy_file(allow_src.read_text(), snippets_dir / "cloudflare-allow.conf")
+            if not preview:
+                print_success(f"Snippet files deployed to {snippets_dir}")
+
+        _apply_site_selection(
+            sites_dir, CF_REALIP_INCLUDE, "real IP", to_enable, to_disable, preview=preview,
+        )
+
+        _apply_site_selection(
+            sites_dir, CF_ALLOW_INCLUDE, "Cloudflare-only", allow_enable, allow_disable, preview=preview,
+        )
+
+        # Validate and reload before offering changes to root's schedule.
+        changes_made = redeploy or to_enable or to_disable or allow_enable or allow_disable
+        if changes_made:
+            heading = "Planned nginx commands" if preview else "Testing & reloading nginx"
+            click.secho(f"\n── {heading} ──", bold=True)
+            result = run(cfg.config_test_cmd, use_sudo=True, check=False)
+            if not result.ok:
+                print_error("Nginx config test failed. Review site and snippet edits before reloading.")
+                print_error(result.stderr)
+                raise SystemExit(1)
+
+    if changes_made:
+        run(cfg.reload_cmd, use_sudo=True)
+        if not preview:
+            print_success("Nginx configuration valid and reloaded.")
 
     # ── Step 4: Cronjob ─────────────────────────────────────────────
     click.secho("\n── Step 4: Cloudflare IP refresh cronjob ──", bold=True)
 
-    any_allow = _any_site_has_cloudflare_allow(sites_dir, sites)
-    cron_installed = _is_cronjob_installed(script_path)
-
-    if any_allow:
+    if preview:
+        any_allow = bool(allow_enable) or _any_site_has_cloudflare_allow(
+            sites_dir, [site for site in sites if site not in allow_disable]
+        )
+        action = "offer daily refresh installation if absent" if any_allow else "offer removal if present"
+        print_command(f"Root crontab not checked. Would {action}.", dry_run=True)
+    elif _any_site_has_cloudflare_allow(sites_dir, sites):
         click.echo("At least one site restricts to Cloudflare-only IPs.")
         click.echo("A daily cronjob keeps the IP whitelist up to date.")
         if cron_installed:
@@ -403,32 +533,27 @@ def cloudflare_setup(ctx: click.Context) -> None:
         else:
             click.echo("No cronjob needed.")
 
-    # ── Final: test & reload ────────────────────────────────────────
-    changes_made = to_enable or to_disable or allow_enable or allow_disable
-    if changes_made:
-        click.secho("\n── Testing & reloading nginx ──", bold=True)
-        result = run(cfg.config_test_cmd, use_sudo=True, check=False)
-        if result.ok:
-            run(cfg.reload_cmd, use_sudo=True)
-            print_success("Nginx configuration valid and reloaded.")
-        else:
-            print_error("Nginx config test failed! Check your site configs.")
-            print_error(result.stderr)
-            raise SystemExit(1)
-
     # ── Summary ─────────────────────────────────────────────────────
     click.secho("\n── Summary ──", bold=True)
     summary_rows = []
     for site in sites:
         sp = sites_dir / site
-        realip = "ON" if _site_has_include(sp, CF_REALIP_INCLUDE) else "OFF"
-        allow = "ON" if _site_has_include(sp, CF_ALLOW_INCLUDE) else "OFF"
+        realip_on = _site_has_include(sp, CF_REALIP_INCLUDE)
+        allow_on = _site_has_include(sp, CF_ALLOW_INCLUDE)
+        if preview:
+            realip_on = site in to_enable or (realip_on and site not in to_disable)
+            allow_on = site in allow_enable or (allow_on and site not in allow_disable)
+        realip = "ON" if realip_on else "OFF"
+        allow = "ON" if allow_on else "OFF"
         realip_fmt = f"[green]{realip}[/green]" if realip == "ON" else f"[dim]{realip}[/dim]"
         allow_fmt = f"[green]{allow}[/green]" if allow == "ON" else f"[dim]{allow}[/dim]"
         summary_rows.append((site, realip_fmt, allow_fmt))
 
-    print_table("Cloudflare Status", ["Site", "Real IP", "CF-Only"], summary_rows)
+    title = "Planned Cloudflare Status" if preview else "Cloudflare Status"
+    print_table(title, ["Site", "Real IP", "CF-Only"], summary_rows)
 
+    if preview:
+        return
     cron_status = "installed" if _is_cronjob_installed(script_path) else "not installed"
     click.echo(f"Refresh cronjob: {cron_status}")
     click.echo()

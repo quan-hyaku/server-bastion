@@ -1,0 +1,8 @@
+#!/bin/sh
+# Forced SSH command installed root-owned and non-writable by the monitoring user.
+set -eu
+case "${SSH_ORIGINAL_COMMAND-}" in
+  status) exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /opt/bastion/bin/bastion --json --profile /etc/bastion/monitor.yaml health status --monitor ;;
+  freshness) exec /bin/cat /var/lib/bastion-health/success.json ;;
+  *) exit 64 ;;
+esac

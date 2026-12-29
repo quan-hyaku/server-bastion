@@ -4,6 +4,17 @@ A CLI tool for Linux server administration. Wraps common sysadmin tasks — ngin
 
 ## Install
 
+**From a built wheel on Linux with uv and Python 3.11 or later**
+
+```bash
+uv tool install ./dist/bastion-0.2.0-py3-none-any.whl
+bastion --version
+```
+
+To build and verify the wheel from a checkout, run `uv build` followed by
+`uv run python scripts/smoke-install.py dist/bastion-0.2.0-py3-none-any.whl`.
+The source archive includes the optional systemd collector installer.
+
 **On an Ubuntu/Debian server:**
 
 ```bash
@@ -18,13 +29,15 @@ This installs prerequisites (curl, git, python3), uv, and bastion as a user-loca
 bash <(curl -fsSL https://raw.githubusercontent.com/quan-hyaku/server-bastion/main/install.sh) --repo https://github.com/quan-hyaku/server-bastion.git
 ```
 
-**With passwordless sudo for bastion commands:**
+**For reporting accounts**, see [Monitoring without administrator access](#monitoring-without-administrator-access).
+
+**Optional passwordless sudo for trusted administrators only**
 
 ```bash
 bash install.sh --sudoers
 ```
 
-This creates `/etc/sudoers.d/bastion` allowing your user to run nginx, ufw, fail2ban, postgres, and sysctl commands without a password prompt.
+This grants broad administrative privileges. Never use it for applications or collectors. It creates `/etc/sudoers.d/bastion` allowing your user to run nginx, ufw, fail2ban, postgres, and sysctl commands without a password prompt.
 
 **Development (local):**
 
@@ -57,12 +70,25 @@ Manage nginx sites and Cloudflare integration.
 ```bash
 bastion nginx list-sites                     # list sites with enabled/disabled status
 bastion nginx enable example.com             # enable site + test + reload
-bastion nginx disable example.com            # disable site + reload
+bastion nginx disable example.com            # disable site + test + reload
 bastion nginx test                           # run nginx -t
 bastion nginx reload                         # test then reload
 
 bastion nginx cloudflare                     # interactive Cloudflare setup
 ```
+
+Enabling a site preserves matching links and refuses conflicting entries. If
+validation fails, Bastion attempts to remove only the new link and skips reload.
+If rollback fails, inspect the reported path and run `bastion nginx test`
+before reloading. Existing optional sudoers rules for `ln -sf` need review
+because site creation now uses GNU `ln -sT` to prevent overwrites.
+
+Disabling a site removes only a symlink and tests the configuration before
+reload. If the test fails, Bastion tries to restore the original link without
+overwriting a replacement. The optional passwordless rule covers absolute
+destinations under `/etc/nginx/sites-available/`. Restoring a relative link
+may require an administrator. If restoration fails, inspect the reported
+destination and restore it manually before testing and reloading.
 
 **Cloudflare setup** walks you through:
 1. Deploying Cloudflare IP snippet files to `/etc/nginx/snippets/`
@@ -70,9 +96,29 @@ bastion nginx cloudflare                     # interactive Cloudflare setup
 3. Toggling Cloudflare-only access per site (deny non-CF traffic)
 4. Installing a daily cronjob to refresh Cloudflare IP ranges
 
+Use `bastion --dry-run nginx cloudflare` to preview site selections without
+running privileged commands. The preview leaves root’s cron status unknown.
+Declining deployment when either snippet is missing cancels setup.
+
+Live setup checks root’s crontab before writing files. If nginx validation
+fails, Bastion skips the reload and cron changes. Bastion attempts to restore
+original files and remove newly created snippets. Serialize edits and review
+any rollback failures. A failed reload leaves validated edits in place. Run `sudo nginx -t` before
+reloading. Avoid concurrent edits to root’s crontab during setup.
+
 ### postgres
 
-Manage PostgreSQL databases.
+Automatic backups now use UTC timestamped filenames. Read `data.backup.path` from
+`--json` for the actual path. The local default creates a missing
+`/var/backups/postgresql` directory with mode 0700 for the postgres OS user.
+Existing directories are left unchanged. Prepare other destinations yourself.
+Automatic local dumps use a private staging file and are renamed into place
+after pg_dump succeeds. The operator needs permission to create the directory
+and run mktemp, pg_dump, mv and cleanup as the database OS user. The optional
+legacy sudoers policy alone does not cover all these operations.
+
+An explicit `-o` writes directly to the specified path and can overwrite it.
+Use a protected destination. Schedule retention separately and verify restores.
 
 ```bash
 bastion postgres status                      # check if postgres is running
@@ -81,7 +127,7 @@ bastion postgres create-db myapp             # create a database
 bastion postgres create-db myapp --owner app # create with specific owner
 bastion postgres drop-db myapp --force       # drop without confirmation
 bastion postgres backup myapp                # pg_dump to /var/backups/postgresql/
-bastion postgres backup myapp -o /tmp/db.sql # pg_dump to custom path
+bastion postgres backup myapp -o /var/backups/postgresql/custom.sql # pg_dump to custom path
 ```
 
 ### firewall
@@ -98,7 +144,10 @@ bastion firewall list-rules                  # numbered rule list
 
 ### fail2ban
 
-Manage fail2ban jails, bans, and deploy bundled jail configs.
+The bundled sshd jail uses /var/log/auth.log when present and the systemd
+journal otherwise. Preview with `show-config sshd`. Setup validates the installed
+configuration and can start a failed Fail2ban service after deploying the sshd
+jail. Review existing local overrides on upgrades.
 
 ```bash
 bastion fail2ban status                      # overall status
@@ -137,6 +186,13 @@ bastion tune limits '*' nofile 65535         # set a limits.conf entry
 bastion tune apply webserver                 # apply bundled preset
 bastion tune apply database --force          # apply without confirmation
 ```
+
+`tune limits` appends soft and hard entries to the configured file. Repeating the
+command adds another pair. Check existing entries with `tune show --section limits`
+before retrying after an interruption. If append permission is denied, have an
+administrator review the exact `sudo tee -a --` command shown by `--dry-run`.
+Older sudoers installations may only allow the overwrite form used by `tune apply`.
+Presets replace the managed files, so back up local changes before applying one.
 
 **Bundled presets:**
 - `webserver` — optimized for nginx + high-concurrency HTTP
@@ -187,76 +243,131 @@ adds `data.checks` (category, name, status pass/fail/skip, detail, fix) and `dat
 `health status` adds `data.system` (host, uptime, cpus, load, failed SSH logins, banned
 IPs, pending/security updates).
 
-**Keep bastion off the network.** It runs commands with sudo, so do not wrap it in an HTTP
-server. When your application runs on the same host, call it as a subprocess and parse stdout:
+### Monitoring without administrator access
 
-```python
-import json, subprocess
+Use a dedicated ordinary account without sudo rights. From a trusted checkout with
+uv already installed, run the following as that account.
 
-proc = subprocess.run(
-    ["bastion", "--json", "health", "status"],
-    capture_output=True, text=True, timeout=120,
-)
-report = json.loads(proc.stdout)      # always present, even on failure
-if not report["ok"]:
-    raise RuntimeError(report["messages"][-1]["text"])
+```bash
+bash install.sh --monitoring
+"$HOME/.local/share/bastion-monitor/bin/bastion" --json health status --monitor
 ```
 
-Two things the calling account needs:
+This installs the CLI in a separate user directory. It skips system packages, sudoers,
+shell setup and the normal admin installation. The CLI still contains administrative
+commands. The OS account controls access. Health checks never invoke sudo. A protected
+certificate, journal or Fail2ban socket can therefore produce an unknown check.
 
-- **Passwordless sudo for the commands bastion runs**, otherwise `sudo` waits for a password
-  and the subprocess hangs. Run `bash install.sh --sudoers` *as the account your app runs
-  under* (for example `www-data` or a dedicated `bastion-app` user). That account is then
-  effectively root for those commands, so treat it accordingly.
-- **Non-interactive flags** (`--force`, `--no-install`, ...) on commands that would prompt.
+**Migrating an existing app account** — This installer leaves existing grants intact.
+Review effective permissions with an administrator, including groups and any prior
+`/etc/sudoers.d/bastion` entries. Use a fresh, unprivileged account or have the
+administrator revoke the app's old grants and verify them before switching. Preserve
+separate administrator access. Never grant broad sudo access to improve report coverage.
+
+### Optional protected metrics on systemd
+
+For an unprivileged application, create a dedicated reader group and add only
+authorized monitoring accounts to it. As an administrator, review the scripts
+in a trusted checkout and substitute that group name for `vmmonitor`.
+
+```bash
+sudo bash packaging/install-metrics.sh vmmonitor
+systemctl list-timers 'bastion-*'
+```
+
+The root-owned security job publishes only the SSH match count, current ban
+count, UFW state and sample timestamp every minute. A dedicated non-login system account (bastion-updates)
+reads local package metadata every five minutes. It uses Ubuntu apt-check or
+the system Python's python3-apt package. The jobs do not refresh package lists.
+The two files are group-readable under /run/bastion-metrics and
+/run/bastion-updates. No passwords, raw journal entries or IP lists are shared.
+Neither job accepts commands from clients. An active timer can take a few
+seconds to produce the first sample.
+
+Health checks report the source and sample age. After 150 seconds for
+security or 900 seconds for updates, Bastion falls back to direct queries under
+the caller's identity. Restricted or failed checks remain unknown. The direct
+python-apt fallback counts upgradable packages with security candidate origins,
+which may differ from Ubuntu's simulated upgrade plan. To stop collection use
+`sudo systemctl disable --now bastion-metrics.timer bastion-updates.timer`.
+Existing snapshots age out automatically.
+
+### Scheduled monitoring and recovery
+
+See the [operations guide](docs/operations.md) for role profiles, readiness,
+backup records, the five-minute systemd timer, local incident history, SSH
+freshness checks, pilot measurements and release rollback.
+
+### Reading host health
+
+`ok` indicates whether the command produced a report. Read `data.health.overall`
+for the host verdict. Default exit behavior stays compatible with existing scripts.
+Add `health status --monitor` to use the following exit codes on completed reports.
+
+| Overall | Exit | Meaning |
+|---|---|---|
+| healthy | 0 | All applicable required checks are healthy |
+| warning | 1 | A threshold was reached or security updates are pending |
+| critical | 2 | A critical threshold was reached or a required service is down |
+| unknown | 3 | Evidence is missing or invalid and no critical failure was confirmed |
+
+Critical takes precedence over unknown, then warning, then healthy. Check
+`data.health.complete` independently. A failed service and a timed-out disk probe
+produce `critical` with `complete=false`. The versioned report includes `observed_at`
+in UTC and `checks` with IDs, statuses and measurements or reason codes. The collection
+budget is 30 seconds. An unavailable observation is never a measured zero.
+
+By default Bastion checks nginx, postgresql, ufw, fail2ban, clamav-daemon and
+clamav-freshclam. Absent ClamAV units are skipped by default. Installed but
+stopped units and explicitly required missing units still count as failures.
+List the required systemd units in your trusted YAML profile.
+The postgresql unit also triggers pg_isready against the configured database.
+The ufw unit triggers an unprivileged filtering check, which may return unknown
+when access is restricted. An empty list disables unit checks. Explicitly skipped checks are recorded as
+`skipped` and excluded from the verdict. Skip only observations outside the scope
+of this collector. The SSH counter measures matching journal lines over 24 hours.
+The ban count sums current jail memberships.
+
+```yaml
+health:
+  services: [nginx, postgresql]
+  skip_checks: [fail2ban]  # allowed names are ssh, fail2ban, ssl and updates
+```
+
+### Calling from an application
+
+Keep Bastion off the network. Use a fixed command under the monitoring account.
+Pass a trusted profile with the global `--profile` option if needed. Handle execution
+errors before interpreting a monitoring exit code. Forced termination can leave no output.
+
+```python
+import json
+import subprocess
+from pathlib import Path
+
+binary = Path.home() / ".local/share/bastion-monitor/bin/bastion"
+try:
+    proc = subprocess.run(
+        [binary, "--json", "health", "status", "--monitor"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
+    )
+    report = json.loads(proc.stdout)
+except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    raise RuntimeError("No valid health report") from exc
+if not report["ok"]:
+    raise RuntimeError("Bastion execution failed")
+health = report["data"]["health"]
+print(health["overall"], health["complete"])
+```
 
 ### Calling from a Docker container
 
-Bastion manages the **host** (nginx, ufw, fail2ban, systemd, apt). Installing it inside a
-container does nothing useful, and giving the container the Docker socket or `--privileged`
-to reach the host is a bigger hole than anything bastion protects. Do not pass bastion into
-the container. Bridge out to the host over SSH with a key that can only run an allowlist:
-
-1. On the host, create a low-privilege account for the app and give it bastion's sudoers
-   entries: `sudo -u bastion-app bash install.sh --sudoers`.
-
-2. Install a forced-command gateway at `/usr/local/bin/bastion-gateway` (owned by root, `0755`):
-
-   ```bash
-   #!/bin/bash
-   # Only ever runs `bastion --json <allowed subcommand>`; the caller cannot pick anything else.
-   set -euo pipefail
-   read -ra args <<< "${SSH_ORIGINAL_COMMAND:-}"
-   case "${args[0]:-} ${args[1]:-}" in
-     "health status"|"audit run"|"ssl status"|"nginx list-sites"|"fail2ban list-jails") ;;
-     *) echo '{"ok": false, "messages": [{"level": "error", "text": "command not allowed"}]}'; exit 1 ;;
-   esac
-   exec bastion --json "${args[@]}"
-   ```
-
-3. In `/home/bastion-app/.ssh/authorized_keys`, pin the container's key to that gateway:
-
-   ```
-   command="/usr/local/bin/bastion-gateway",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA... app
-   ```
-
-4. From the container, call the host through the bridge gateway (`host.docker.internal` on
-   Docker Desktop; on Linux add `--add-host=host.docker.internal:host-gateway` to `docker run`
-   or `extra_hosts: ["host.docker.internal:host-gateway"]` in compose) with the private key
-   mounted read-only:
-
-   ```python
-   proc = subprocess.run(
-       ["ssh", "-i", "/run/secrets/bastion_key", "-o", "StrictHostKeyChecking=accept-new",
-        "bastion-app@host.docker.internal", "health", "status"],
-       capture_output=True, text=True, timeout=120,
-   )
-   report = json.loads(proc.stdout)
-   ```
-
-Extend the allowlist in step 2 as your app needs more commands. If sshd must not listen on
-the bridge, bind it to the bridge address only (`ListenAddress 172.17.0.1`) and keep ufw's
-rule for port 22 scoped to that source.
+Run the fixed collector on the host. Write its JSON report to a restricted directory
+using an atomic rename, then mount only that directory read-only into the authorized
+container. Check the report timestamp and flag stale data. Keep the Docker socket,
+host credentials and privileged commands out of the container. For administrative
+operations, use a separate authenticated helper with explicitly authorized, typed
+actions and fixed arguments. Never forward user-supplied CLI commands.
 
 ## Config Profiles
 
@@ -328,11 +439,12 @@ uv sync                  # install deps
 uv run pytest            # run tests
 uv run pytest -v         # verbose test output
 uv run bastion --help  # run locally
+uv run python scripts/smoke-install.py  # test a wheel in a temporary environment
 ```
 
 ## Requirements
 
 - Python >= 3.11
 - Ubuntu/Debian (tested on Ubuntu 22.04+)
-- System tools: nginx, postgresql, ufw, fail2ban (installed by `install.sh`)
+- Install system tools such as nginx, PostgreSQL, UFW and Fail2ban separately for the commands you use.
 - Most commands require sudo access

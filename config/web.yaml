@@ -1,0 +1,8 @@
+name: web
+health:
+  services: [nginx]
+  optional_services: [fail2ban]
+  readiness_url: http://127.0.0.1:8080/ready
+  readiness_code: 200
+  mounts: [/]
+  skip_checks: [fail2ban]

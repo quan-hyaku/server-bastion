@@ -10,7 +10,7 @@ import yaml
 
 from bastion.config import get_config
 from bastion.output import print_error, print_panel, print_success, print_table, print_warning
-from bastion.runner import read_file_sudo, run, write_file_sudo
+from bastion.runner import run, write_file_sudo
 
 
 @click.group("tune")
@@ -103,16 +103,19 @@ def apply_preset(ctx: click.Context, preset: str, force: bool) -> None:
         content = "\n".join(lines) + "\n"
         write_file_sudo(cfg.limits_conf, content)
 
-    print_success(f"Preset '{preset}' applied.")
+    if not ctx.obj.get("dry_run"):
+        print_success(f"Preset '{preset}' applied.")
 
 
 @tune.command("sysctl")
 @click.argument("key")
 @click.argument("value")
-def set_sysctl(key: str, value: str) -> None:
+@click.pass_context
+def set_sysctl(ctx: click.Context, key: str, value: str) -> None:
     """Set a single sysctl value."""
     run(["sysctl", "-w", f"{key}={value}"], use_sudo=True)
-    print_success(f"Set {key} = {value}")
+    if not ctx.obj.get("dry_run"):
+        print_success(f"Set {key} = {value}")
 
 
 @tune.command("limits")
@@ -124,15 +127,8 @@ def set_limits(ctx: click.Context, domain: str, item: str, value: str) -> None:
     """Set a single limits.conf entry (e.g., '* nofile 65535')."""
     cfg = get_config(ctx).tune
     new_lines = f"{domain} soft {item} {value}\n{domain} hard {item} {value}\n"
-    limits_path = Path(cfg.limits_conf)
-
-    # Read existing content and append safely via stdin
-    existing = ""
-    try:
-        existing = read_file_sudo(limits_path)
-    except Exception:
-        pass  # File may not exist yet
-
-    content = existing.rstrip("\n") + "\n" + new_lines if existing else new_lines
-    write_file_sudo(limits_path, content)
-    print_success(f"Set {item} = {value} for {domain}")
+    # Append without reading or truncating. A leading newline also separates
+    # the first entry from a previous line that lacks a trailing newline.
+    run(["tee", "-a", "--", cfg.limits_conf], use_sudo=True, input="\n" + new_lines, timeout=10)
+    if not ctx.obj.get("dry_run"):
+        print_success(f"Set {item} = {value} for {domain}")

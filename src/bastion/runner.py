@@ -40,10 +40,12 @@ def run(
     *,
     use_sudo: bool = False,
     check: bool = True,
-    timeout: int = 30,
+    timeout: float = 30,
     ctx: click.Context | None = None,
     env: dict[str, str] | None = None,
     input: str | None = None,
+    umask: int = -1,
+    strip_stdout: bool = True,
 ) -> RunResult:
     """Execute a shell command with dry-run, sudo, and logging support.
 
@@ -83,12 +85,13 @@ def run(
         timeout=timeout,
         env=env,
         input=input,
+        umask=umask,
     )
 
     result = RunResult(
         command=cmd_display,
         returncode=proc.returncode,
-        stdout=proc.stdout.strip() if proc.stdout else "",
+        stdout=proc.stdout.strip() if strip_stdout else proc.stdout,
         stderr=proc.stderr.strip() if proc.stderr else "",
     )
 

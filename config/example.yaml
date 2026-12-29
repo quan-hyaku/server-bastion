@@ -5,6 +5,19 @@
 name: "production-webserver"
 description: "Production web server running nginx + postgres"
 
+# Only list services required on this particular host.
+health:
+  services: [nginx, postgresql, ufw, fail2ban]
+  optional_services: [clamav-daemon]
+  disk_percent: [80, 90]  # warning, critical
+  inode_percent: [80, 90]
+  memory_percent: [80, 90]
+  certificate_days: [30, 7]
+  deadline_seconds: 30
+  excluded_mounts: []
+  mounts: []  # empty selects all supported mounts
+  skip_checks: []  # optional exclusions: ssh, ssl, fail2ban, updates
+
 nginx:
   sites_available: "/etc/nginx/sites-available"
   sites_enabled: "/etc/nginx/sites-enabled"

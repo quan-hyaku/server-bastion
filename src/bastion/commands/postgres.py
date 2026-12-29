@@ -5,13 +5,16 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import click
 
+from bastion.monitor import publish
 from bastion.config import PostgresConfig, get_config
-from bastion.output import print_error, print_success, print_table, print_warning
-from bastion.runner import RunResult, read_file_sudo, run, write_file_sudo
+from bastion.output import print_command, print_data, print_error, print_success, print_table, print_warning
+from bastion.runner import CommandError, RunResult, read_file_sudo, run, write_file_sudo
 
 
 def _validate_cidr(cidr: str) -> None:
@@ -196,6 +199,8 @@ def pg_status(ctx: click.Context) -> None:
     if not cfg.is_local:
         cmd.extend(["-h", cfg.host])
     result = run(cmd, check=False)
+    if ctx.obj.get("dry_run"):
+        return
     if result.ok:
         print_success(f"PostgreSQL is accepting connections on {cfg.host}:{cfg.port}")
     else:
@@ -233,6 +238,8 @@ def create_db(ctx: click.Context, dbname: str, owner: str | None) -> None:
         cmd.extend(["-O", owner])
     cmd.append(dbname)
     _run_pg(cfg, cmd)
+    if ctx.obj.get("dry_run"):
+        return
     print_success(f"Database '{dbname}' created.")
 
 
@@ -248,23 +255,67 @@ def drop_db(ctx: click.Context, dbname: str, force: bool) -> None:
     cfg = get_config(ctx).postgres
     cmd = _pg_base(cfg, "dropdb") + [dbname]
     _run_pg(cfg, cmd)
+    if ctx.obj.get("dry_run"):
+        return
     print_success(f"Database '{dbname}' dropped.")
 
 
 @postgres.command("backup")
 @click.argument("dbname")
 @click.option("--output", "-o", type=click.Path(), default=None, help="Output file path.")
+@click.option("--record", type=click.Path(path_type=Path), help="Private completion record for this database.")
 @click.pass_context
-def backup_db(ctx: click.Context, dbname: str, output: str | None) -> None:
+def backup_db(ctx: click.Context, dbname: str, output: str | None, record: Path | None) -> None:
     """Backup a PostgreSQL database using pg_dump."""
     _validate_pg_identifier(dbname, "database name")
     cfg = get_config(ctx).postgres
+    managed = output is None and cfg.is_local
+    if record and (not managed or not record.is_absolute() or record.suffix != ".json"):
+        raise click.UsageError("--record requires an automatic local backup and an absolute .json path.")
     if output is None:
         backup_dir = Path(cfg.backup_dir)
-        output = str(backup_dir / f"{dbname}.sql")
+        # Only bootstrap the built-in local directory. Never chown an
+        # existing path or create a profile-supplied directory as root.
+        if (cfg.is_local and cfg.user == "postgres"
+                and backup_dir == Path("/var/backups/postgresql")):
+            try:
+                backup_dir.lstat()
+            except FileNotFoundError:
+                run(["install", "-d", "-m", "0700", "-o", "postgres", "-g", "postgres",
+                     str(backup_dir)], use_sudo=True)
+            else:
+                if backup_dir.is_symlink() or not backup_dir.is_dir():
+                    raise click.ClickException("Expected a real PostgreSQL backup directory.")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        output = str(backup_dir / f"{dbname}-{stamp}.sql")
 
-    cmd = _pg_base(cfg, "pg_dump") + ["-f", output, dbname]
-    _run_pg(cfg, cmd)
+    # sudo can reset the caller's umask. Stage automatic local dumps as the
+    # database OS user with mode 0600 and publish only after pg_dump succeeds.
+    target = output
+    if managed:
+        template = str(Path(output).parent / ".bastion-XXXXXXXXXX")
+        created = run(["sudo", "-u", cfg.user, "mktemp", "--", template])
+        target = template if ctx.obj.get("dry_run") else created.stdout
+        if not target:
+            raise click.ClickException("No PostgreSQL staging file was created.")
+    try:
+        cmd = _pg_base(cfg, "pg_dump") + ["-f", target, dbname]
+        _run_pg(cfg, cmd, timeout=1800, umask=0o077)
+        if managed:
+            run(["sudo", "-u", cfg.user, "mv", "-T", "--", target, output])
+    except (CommandError, OSError, subprocess.TimeoutExpired):
+        if managed:
+            run(["sudo", "-u", cfg.user, "rm", "-f", "--", target], check=False)
+        raise
+    if ctx.obj.get("dry_run"):
+        return
+    if record:
+        try:
+            publish(record, {"kind": "backup", "completed_at": int(datetime.now(timezone.utc).timestamp()),
+                             "database": dbname})
+        except OSError:
+            raise click.ClickException(f"Backup published at {output}, but recording completion failed.") from None
+    print_data("backup", {"database": dbname, "path": output})
     print_success(f"Database '{dbname}' backed up to {output}.")
 
 
@@ -294,6 +345,18 @@ def remote_access(
     Disable:        bastion postgres remote-access --disable
     Remove a CIDR:  bastion postgres remote-access --disable --cidr 10.0.0.0/24
     """
+    if ctx.obj.get("dry_run"):
+        if action == "enable":
+            if not cidr:
+                raise click.UsageError("--cidr is required")
+            _validate_pg_identifier(database, "database")
+            _validate_pg_identifier(pg_user, "user")
+        if cidr:
+            _validate_cidr(cidr)
+        print_command(f"PostgreSQL remote access {action} {cidr or ''}".strip(), dry_run=True)
+        if action != "status":
+            print_command("Update PostgreSQL configuration and restart PostgreSQL", dry_run=True)
+        return
     conf_dir = _find_pg_config_dir()
     if not conf_dir:
         print_error("Could not find PostgreSQL config directory.")

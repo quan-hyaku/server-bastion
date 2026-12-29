@@ -14,7 +14,7 @@ from pathlib import Path
 
 import click
 
-from bastion.output import console, print_error, print_success, print_table, print_warning
+from bastion.output import print_command, console, print_error, print_success, print_table, print_warning
 from bastion.runner import read_file_sudo, run, write_file_sudo
 
 
@@ -236,6 +236,9 @@ def manage_token(set_token: str | None, show: bool, remove: bool) -> None:
       https://dash.cloudflare.com/profile/api-tokens
       Required permissions: Zone.SSL and Certificates, Zone.Zone (read)
     """
+    if click.get_current_context().obj.get("dry_run"):
+        print_command(f"{'Save' if set_token else 'Remove' if remove else 'Inspect'} Cloudflare token at {TOKEN_FILE}", dry_run=True)
+        return
     if set_token:
         if set_token == "-":
             set_token = click.prompt("Cloudflare API token", hide_input=True)
@@ -303,6 +306,9 @@ def cloudflare_origin_cert(
       bastion ssl cloudflare-origin example.com --validity 365
     """
     _validate_domain(domain)
+    if click.get_current_context().obj.get("dry_run"):
+        print_command(f"Request Cloudflare Origin certificate for {domain}{' and install in nginx' if install else ''}", dry_run=True)
+        return
     token = _get_token(token)
 
     # Build hostnames list
@@ -409,6 +415,9 @@ def certbot_dns(
       bastion ssl certbot-dns example.com --wildcard --email admin@example.com
     """
     _validate_domain(domain)
+    if click.get_current_context().obj.get("dry_run"):
+        print_command(f"Request DNS certificate using certbot for {domain}{' and install in nginx' if install else ''}", dry_run=True)
+        return
     token = _get_token(token)
 
     # Check certbot is installed
@@ -691,6 +700,9 @@ def revoke_cert(domain: str, token: str | None, delete: bool) -> None:
       bastion ssl cloudflare-revoke example.com --delete
     """
     _validate_domain(domain)
+    if click.get_current_context().obj.get("dry_run"):
+        print_command(f"Revoke certificate for {domain}{' and delete local files' if delete else ''}", dry_run=True)
+        return
 
     cert_path, key_path = _cert_paths(domain)
     id_path = _cert_dir(domain) / "cert-id"
@@ -729,6 +741,10 @@ def revoke_cert(domain: str, token: str | None, delete: bool) -> None:
             print_warning("Certificate ID not found. Cannot revoke via API.")
             print_warning("Revoke manually at: https://dash.cloudflare.com → SSL/TLS → Origin Server")
 
+            raise SystemExit(1)
+    else:
+        raise click.ClickException("Unknown certificate issuer. No files deleted.")
+
     if delete:
         cert_dir = _cert_dir(domain)
         run(["rm", "-rf", str(cert_dir)], use_sudo=True, timeout=10)
@@ -744,6 +760,9 @@ def renew_certs() -> None:
 
     Runs certbot renew. Origin certs don't need renewal (15-year validity).
     """
+    if click.get_current_context().obj.get("dry_run"):
+        print_command("sudo certbot renew --non-interactive", dry_run=True)
+        return
     if not run(["which", "certbot"], check=False, timeout=5).ok:
         click.echo("certbot not installed — no Let's Encrypt certs to renew.")
         return

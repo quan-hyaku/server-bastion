@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from bastion.cli import cli
@@ -49,3 +52,23 @@ class TestFirewallCommands:
         assert result.exit_code == 0
         call_args = mock_run.call_args[0][0]
         assert "53/udp" in call_args
+
+
+@pytest.mark.parametrize("action", ["status", "list-rules"])
+def test_permission_denied_is_not_an_empty_firewall(action):
+    denied = subprocess.CompletedProcess([], 1, "", "Permission denied")
+    with patch("bastion.runner.subprocess.run", return_value=denied):
+        result = CliRunner().invoke(cli, ["--json", "firewall", action])
+    assert result.exit_code == 1
+    doc = json.loads(result.stdout)
+    assert not doc["ok"]
+    assert "Permission denied" in doc["messages"][-1]["text"]
+
+
+@pytest.mark.parametrize("action", ["allow", "deny"])
+def test_firewall_preview_does_not_claim_success(action):
+    with patch("bastion.runner.subprocess.run") as execute:
+        result = CliRunner().invoke(cli, ["--json", "--dry-run", "firewall", action, "443"])
+    execute.assert_not_called()
+    assert result.exit_code == 0
+    assert [m["level"] for m in json.loads(result.stdout)["messages"]] == ["dry-run"]

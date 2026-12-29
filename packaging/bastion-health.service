@@ -1,0 +1,20 @@
+[Unit]
+Description=Bastion read-only health snapshot
+
+[Service]
+Type=oneshot
+User=bastion-monitor
+Group=bastion-monitor
+UMask=0077
+StateDirectory=bastion-health
+StateDirectoryMode=0700
+ExecStart=/opt/bastion/bin/bastion --profile /etc/bastion/monitor.yaml health collect --directory /var/lib/bastion-health
+TimeoutStartSec=60
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
